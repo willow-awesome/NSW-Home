@@ -1,0 +1,49 @@
+# Builds the Android app (a debug APK, signed with the debug key so it installs) from
+# this repository's source, after applying android-apps.patch if that file is present.
+# Run it by hand: Actions > "android apk" > Run workflow. The APK is then at the
+# bottom of the run's page, under Artifacts.
+name: android apk
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply android-apps.patch
+        run: |
+          if [ -f android-apps.patch ]; then
+            git apply --whitespace=nowarn android-apps.patch
+            echo "patch applied"
+          else
+            echo "no patch file: building the code as it is"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install the Android SDK parts the build needs
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;36.1.0" "ndk;28.2.13676358" "cmake;3.22.1"
+
+      - name: Fetch the third-party sources
+        run: bash android/fetch_deps.sh
+
+      - name: Build the debug APK
+        working-directory: android
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NSW-Home-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
