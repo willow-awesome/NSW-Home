@@ -1,0 +1,461 @@
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index cdf8b62..582635f 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -38,6 +38,12 @@
+         <package android:name="skyline.emu" />
+         <package android:name="org.stratoemu.strato" />
+         <package android:name="org.stratoemu.strato.dev" />
++        <!-- Every app with a launcher icon, so that any installed app (an Android
++             port of a game, say) can be added to the menu as a game. -->
++        <intent>
++            <action android:name="android.intent.action.MAIN" />
++            <category android:name="android.intent.category.LAUNCHER" />
++        </intent>
+     </queries>
+ 
+     <application
+diff --git a/android/app/src/main/java/app/nswhome/NSWHomeActivity.java b/android/app/src/main/java/app/nswhome/NSWHomeActivity.java
+index bfb24dd..84d1c4f 100644
+--- a/android/app/src/main/java/app/nswhome/NSWHomeActivity.java
++++ b/android/app/src/main/java/app/nswhome/NSWHomeActivity.java
+@@ -11,7 +11,11 @@ import android.content.IntentFilter;
+ import android.content.UriPermission;
+ import android.content.pm.ApplicationInfo;
+ import android.content.pm.PackageManager;
++import android.content.pm.ResolveInfo;
+ import android.database.Cursor;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.drawable.Drawable;
+ import android.net.Uri;
+ import android.os.BatteryManager;
+ import android.os.Build;
+@@ -34,6 +38,7 @@ import java.io.File;
+ import java.io.FileOutputStream;
+ import java.io.InputStream;
+ import java.util.ArrayList;
++import java.util.HashSet;
+ import java.util.List;
+ 
+ /**
+@@ -502,6 +507,103 @@ public class NSWHomeActivity extends SDLActivity {
+         }
+     }
+ 
++    // ---- installed apps -------------------------------------------------------
++    // Any app with a launcher icon can be a game in the menu (an Android port,
++    // say): it is listed, given its icon, and started as the launcher would.
++
++    /** One "package\tname" per app with a launcher icon, this app left out. */
++    public static String[] installedApps() {
++        NSWHomeActivity a = self;
++        if (a == null) return new String[0];
++        try {
++            PackageManager pm = a.getPackageManager();
++            Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
++            List<ResolveInfo> found = pm.queryIntentActivities(main, 0);
++            ArrayList<String> out = new ArrayList<>();
++            HashSet<String> seen = new HashSet<>();
++            for (ResolveInfo ri : found) {
++                String pkg = ri.activityInfo.packageName;
++                if (pkg.equals(a.getPackageName()) || !seen.add(pkg)) continue;
++                out.add(pkg + "\t" + ri.loadLabel(pm));
++            }
++            return out.toArray(new String[0]);
++        } catch (Exception e) {
++            return new String[0];
++        }
++    }
++
++    /** The name of the app when `pkg` is installed and can be started; null otherwise. */
++    public static String appLabel(String pkg) {
++        NSWHomeActivity a = self;
++        if (a == null) return null;
++        try {
++            PackageManager pm = a.getPackageManager();
++            if (pm.getLaunchIntentForPackage(pkg) == null) return null;
++            return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
++        } catch (Exception e) {
++            return null; // not installed
++        }
++    }
++
++    /** Starts the installed app as the launcher would. Returns "" or an error code. */
++    public static String launchApp(String pkg) {
++        final NSWHomeActivity a = self;
++        if (a == null) return "NO_ACTIVITY";
++        try {
++            final Intent intent = a.getPackageManager().getLaunchIntentForPackage(pkg);
++            if (intent == null) return "NOT_INSTALLED";
++            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++            final String[] error = {""};
++            final Object done = new Object();
++            final boolean[] finished = {false};
++            a.runOnUiThread(() -> {
++                try {
++                    a.startActivity(intent);
++                } catch (Exception e) {
++                    error[0] = e.getClass().getSimpleName();
++                }
++                synchronized (done) {
++                    finished[0] = true;
++                    done.notifyAll();
++                }
++            });
++            synchronized (done) {
++                long until = System.currentTimeMillis() + 3000;
++                while (!finished[0] && System.currentTimeMillis() < until) done.wait(100);
++            }
++            if (isDebuggableStatic()) Log.i(TAG, "launchApp " + pkg + " -> " + (error[0].isEmpty() ? "ok" : error[0]));
++            return error[0];
++        } catch (Exception e) {
++            return e.getClass().getSimpleName();
++        }
++    }
++
++    /** Writes the app's icon as a 256-pixel square PNG at `dest`, on a dark ground. False when it could not. */
++    public static boolean appIcon(String pkg, String dest) {
++        NSWHomeActivity a = self;
++        if (a == null) return false;
++        try {
++            Drawable d = a.getPackageManager().getApplicationIcon(pkg);
++            final int size = 256;
++            Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
++            bmp.eraseColor(0xFF20252B);
++            Canvas c = new Canvas(bmp);
++            d.setBounds(0, 0, size, size);
++            d.draw(c);
++            File out = new File(dest);
++            File dir = out.getParentFile();
++            if (dir != null) dir.mkdirs();
++            boolean ok;
++            try (FileOutputStream fos = new FileOutputStream(out)) {
++                ok = bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
++            }
++            bmp.recycle();
++            return ok;
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
+     private static boolean isDebuggableStatic() {
+         NSWHomeActivity a = self;
+         return a != null && a.isDebuggable();
+diff --git a/src/data.cpp b/src/data.cpp
+index eb1f0f6..c8d9fe5 100644
+--- a/src/data.cpp
++++ b/src/data.cpp
+@@ -1859,12 +1859,21 @@ std::string AddPcGame(const std::wstring& exe, const std::wstring& name) {
+ }
+ 
+ std::string AddStoreGame(const std::wstring& aumid, const std::wstring& name) {
++#ifdef __ANDROID__
++    // [android] An installed app, by its package name ("com.example.game"), started as the
++    // launcher would. It is kept where Windows keeps a Store app's AUMID.
++    if (aumid.find(L'.') == std::wstring::npos ||
++        aumid.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._") != std::wstring::npos)
++        return "PC_MISSING";
++    if (!StoreAppInstalled(aumid)) return "PC_MISSING"; // only what is installed here
++#else
+     // "<package family>!<app id>": nothing else is started through shell:AppsFolder.
+     if (aumid.find(L'!') == std::wstring::npos || aumid.find_first_of(L"\\/\" ") != std::wstring::npos) return "PC_MISSING";
+ #ifdef _WIN32
+     if (!StoreAppInstalled(aumid)) return "PC_MISSING"; // only what is installed here
+ #else
+     return "PC_MISSING"; // (no Store apps elsewhere)
++#endif
+ #endif
+     PcGame g{PcGameId(L"shell:AppsFolder\\" + aumid), L"shell:AppsFolder\\" + aumid, name.empty() ? aumid : name, {}, aumid, "store", {}};
+     for (const PcGame& o : cfg.pcGames)
+diff --git a/src/lang_strings.inc b/src/lang_strings.inc
+index 24fe059..2e23425 100644
+--- a/src/lang_strings.inc
++++ b/src/lang_strings.inc
+@@ -1364,6 +1364,13 @@ O("No se ha podido añadir la aplicación.", "The app could not be added.", "",
+ O("Aplicación de Microsoft Store", "Microsoft Store App", "", "Application du Microsoft Store", "", "App aus dem Microsoft Store", "App di Microsoft Store", "Aplicación de Microsoft Store", "Microsoft Storeのアプリ", "Microsoft Store 앱", "Microsoft Store 应用", "Microsoft Store 應用程式", "Microsoft Store-app", "Aplicação da Microsoft Store", "Aplicativo da Microsoft Store", "Приложение Microsoft Store")
+ O("Buscando las aplicaciones de Microsoft Store…", "Looking for Microsoft Store apps…", "", "Recherche des applications du Microsoft Store…", "", "Microsoft Store-Apps werden gesucht…", "Ricerca delle app di Microsoft Store…", "Buscando las aplicaciones de Microsoft Store…", "Microsoft Store のアプリを探しています…", "Microsoft Store 앱을 찾는 중…", "正在查找 Microsoft Store 应用…", "正在尋找 Microsoft Store 應用程式…", "Microsoft Store-apps zoeken…", "A procurar aplicações da Microsoft Store…", "Procurando aplicativos da Microsoft Store…", "Поиск приложений Microsoft Store…")
+ O("Esta aplicación de Microsoft Store ya no está instalada.\nPuedes quitarla en sus opciones.", "This Microsoft Store app is no longer installed.\nYou can remove it in its options.", "", "Cette application du Microsoft Store n'est plus installée.\nVous pouvez la retirer dans ses options.", "", "Diese Microsoft Store-App ist nicht mehr installiert.\nDu kannst sie in ihren Optionen entfernen.", "Questa app di Microsoft Store non è più installata.\nPuoi rimuoverla dalle sue opzioni.", "Esta aplicación de Microsoft Store ya no está instalada.\nPuedes quitarla en sus opciones.", "この Microsoft Store アプリはインストールされていません。\nオプションから削除できます。", "이 Microsoft Store 앱은 더 이상 설치되어 있지 않습니다.\n옵션에서 제거할 수 있습니다.", "此 Microsoft Store 应用已不再安装。\n可以在其选项中将其移除。", "此 Microsoft Store 應用程式已不再安裝。\n可以在其選項中將其移除。", "Deze Microsoft Store-app is niet meer geïnstalleerd.\nJe kunt hem verwijderen in zijn opties.", "Esta aplicação da Microsoft Store já não está instalada.\nPode removê-la nas suas opções.", "Este aplicativo da Microsoft Store não está mais instalado.\nVocê pode removê-lo nas opções dele.", "Это приложение Microsoft Store больше не установлено.\nЕго можно удалить в его параметрах.")
++O("Aplicaciones de Android", "Android Apps", "", "Applications Android", "", "Android-Apps", "App Android", "", "Androidアプリ", "Android 앱", "Android 应用", "Android 應用程式", "Android-apps", "Aplicações Android", "Aplicativos Android", "Приложения Android")
++O("Añadir aplicación de Android…", "Add Android App…", "", "Ajouter une application Android…", "", "Android-App hinzufügen…", "Aggiungi app Android…", "Agregar aplicación de Android…", "Androidアプリを追加…", "Android 앱 추가…", "添加 Android 应用…", "新增 Android 應用程式…", "Android-app toevoegen…", "Adicionar aplicação Android…", "Adicionar aplicativo Android…", "Добавить приложение Android…")
++O("Añadir aplicación de Android", "Add Android App", "", "Ajouter une application Android", "", "Android-App hinzufügen", "Aggiungi app Android", "Agregar aplicación de Android", "Androidアプリを追加", "Android 앱 추가", "添加 Android 应用", "新增 Android 應用程式", "Android-app toevoegen", "Adicionar aplicação Android", "Adicionar aplicativo Android", "Добавить приложение Android")
++O("Buscando las aplicaciones instaladas…", "Looking for installed apps…", "", "Recherche des applications installées…", "", "Installierte Apps werden gesucht…", "Ricerca delle app installate…", "", "インストール済みのアプリを探しています…", "설치된 앱을 찾는 중…", "正在查找已安装的应用…", "正在尋找已安裝的應用程式…", "Geïnstalleerde apps zoeken…", "A procurar aplicações instaladas…", "Procurando aplicativos instalados…", "Поиск установленных приложений…")
++O("No se ha encontrado ninguna aplicación para añadir.", "No apps were found to add.", "", "Aucune application à ajouter n'a été trouvée.", "", "Es wurden keine Apps zum Hinzufügen gefunden.", "Nessuna app da aggiungere è stata trovata.", "No se encontró ninguna aplicación para agregar.", "追加できるアプリが見つかりませんでした。", "추가할 앱을 찾지 못했습니다.", "未找到可添加的应用。", "找不到可新增的應用程式。", "Er zijn geen apps gevonden om toe te voegen.", "Não foi encontrada nenhuma aplicação para adicionar.", "Nenhum aplicativo para adicionar foi encontrado.", "Не найдено приложений для добавления.")
++O("Aplicación de Android", "Android App", "", "Application Android", "", "Android-App", "App Android", "", "Androidアプリ", "Android 앱", "Android 应用", "Android 應用程式", "Android-app", "Aplicação Android", "Aplicativo Android", "Приложение Android")
++O("Esta aplicación ya no está instalada.\nPuedes quitarla en sus opciones.", "This app is no longer installed.\nYou can remove it in its options.", "", "Cette application n'est plus installée.\nVous pouvez la retirer dans ses options.", "", "Diese App ist nicht mehr installiert.\nDu kannst sie in ihren Optionen entfernen.", "Questa app non è più installata.\nPuoi rimuoverla dalle sue opzioni.", "", "このアプリはもうインストールされていません。\nオプションから削除できます。", "이 앱은 더 이상 설치되어 있지 않습니다.\n옵션에서 삭제할 수 있습니다.", "此应用已不再安装。\n你可以在其选项中将其移除。", "此應用程式已不再安裝。\n你可以在其選項中移除。", "Deze app is niet meer geïnstalleerd.\nJe kunt hem verwijderen in de opties.", "Esta aplicação já não está instalada.\nPode removê-la nas respetivas opções.", "Este aplicativo não está mais instalado.\nVocê pode removê-lo nas opções dele.", "Это приложение больше не установлено.\nВы можете убрать его в его параметрах.")
+ O("Identificador", "Identifier", "", "Identifiant", "", "Kennung", "Identificativo", "Identificador", "識別子", "식별자", "标识符", "識別碼", "Identificatie", "Identificador", "", "Идентификатор")
+ O("Se pasan tal cual a la aplicación al iniciarla. No todas las aplicaciones las usan.", "Passed to the app as typed when it starts. Not every app uses them.", "", "Transmises telles quelles à l'application à son lancement. Toutes les applications ne les utilisent pas.", "", "Werden beim Start unverändert an die App übergeben. Nicht jede App verwendet sie.", "Vengono passate così come sono all'app all'avvio. Non tutte le app le usano.", "Se pasan tal cual a la aplicación al iniciarla. No todas las aplicaciones las usan.", "起動時にそのままアプリに渡されます。使用しないアプリもあります。", "시작할 때 입력한 그대로 앱에 전달됩니다. 모든 앱이 사용하는 것은 아닙니다.", "启动时按原样传给应用。并非所有应用都会使用。", "啟動時按原樣傳給應用程式。並非所有應用程式都會使用。", "Worden bij het starten ongewijzigd aan de app doorgegeven. Niet elke app gebruikt ze.", "São passadas tal como estão à aplicação ao iniciá-la. Nem todas as aplicações as usam.", "São passadas como estão ao aplicativo ao iniciá-lo. Nem todos os aplicativos as usam.", "Передаются приложению как есть при запуске. Не все приложения их используют.")
+ O("Se ha abierto la aplicación, pero NSW-Home no puede seguirla:\nno cuenta su tiempo de juego ni puede cerrarla.", "The app was opened, but NSW-Home can't follow it:\nits play time isn't counted and it can't be closed from here.", "", "L'application a été ouverte, mais NSW-Home ne peut pas la suivre :\nson temps de jeu n'est pas compté et elle ne peut pas être fermée d'ici.", "", "Die App wurde geöffnet, aber NSW-Home kann sie nicht verfolgen:\nIhre Spielzeit wird nicht gezählt und sie kann nicht von hier geschlossen werden.", "L'app è stata aperta, ma NSW-Home non può seguirla:\nil tempo di gioco non viene contato e non può essere chiusa da qui.", "Se abrió la aplicación, pero NSW-Home no puede seguirla:\nno cuenta su tiempo de juego ni puede cerrarla.", "アプリを開きましたが、NSW-Homeでは追跡できません:\nプレイ時間は記録されず、ここから終了することもできません。", "앱이 열렸지만 NSW-Home에서 추적할 수 없습니다:\n플레이 시간이 기록되지 않으며 여기서 닫을 수 없습니다.", "应用已打开，但 NSW-Home 无法跟踪它：\n不会记录游玩时间，也无法从这里关闭。", "應用程式已開啟，但 NSW-Home 無法追蹤它：\n不會記錄遊玩時間，也無法從這裡關閉。", "De app is geopend, maar NSW-Home kan hem niet volgen:\nde speeltijd wordt niet geteld en hij kan hier niet worden gesloten.", "A aplicação foi aberta, mas o NSW-Home não a consegue seguir:\no tempo de jogo não é contado e não pode ser fechada daqui.", "O aplicativo foi aberto, mas o NSW-Home não consegue acompanhá-lo:\no tempo de jogo não é contado e ele não pode ser fechado daqui.", "Приложение открыто, но NSW-Home не может его отслеживать:\nвремя игры не учитывается, и закрыть его отсюда нельзя.")
+diff --git a/src/port/android/android_jni.cpp b/src/port/android/android_jni.cpp
+index f43fffe..ca9293a 100644
+--- a/src/port/android/android_jni.cpp
++++ b/src/port/android/android_jni.cpp
+@@ -17,7 +17,7 @@ jclass activityClass = nullptr; // global reference: native threads cannot look
+ pthread_key_t envKey;
+ 
+ jmethodID mFilesDir, mDebugExtras, mQuit, mPickStart, mPickPoll, mGrantedRoots, mListDir, mStatPath, mOpenRead,
+-    mEmulatorLabel, mLaunch, mBattery, mSafeInsets;
++    mEmulatorLabel, mLaunch, mBattery, mSafeInsets, mInstalledApps, mAppLabel, mLaunchApp, mAppIcon;
+ 
+ std::mutex grantLock;
+ std::vector<std::string> grantRoots;
+@@ -139,6 +139,10 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* javaVm, void*) {
+                                "Ljava/lang/String;");
+     mBattery = method("battery", "()I");
+     mSafeInsets = method("safeInsets", "()[I");
++    mInstalledApps = method("installedApps", "()[Ljava/lang/String;");
++    mAppLabel = method("appLabel", "(Ljava/lang/String;)Ljava/lang/String;");
++    mLaunchApp = method("launchApp", "(Ljava/lang/String;)Ljava/lang/String;");
++    mAppIcon = method("appIcon", "(Ljava/lang/String;Ljava/lang/String;)Z");
+     if (!Cleared(env)) return JNI_ERR;
+     return JNI_VERSION_1_6;
+ }
+@@ -346,5 +350,53 @@ std::string Launch(const std::string& package, const std::string& activity, cons
+     return out;
+ }
+ 
++std::vector<std::pair<std::string, std::string>> InstalledApps() {
++    std::vector<std::pair<std::string, std::string>> out;
++    JNIEnv* env = Env();
++    if (!env || !activityClass) return out;
++    jobjectArray arr = static_cast<jobjectArray>(env->CallStaticObjectMethod(activityClass, mInstalledApps));
++    if (!Cleared(env) || !arr) return out;
++    for (const std::string& line : StringArray(env, arr)) {
++        const size_t tab = line.find('\t'); // "package<TAB>name"
++        if (tab == std::string::npos || tab == 0) continue;
++        out.emplace_back(line.substr(0, tab), line.substr(tab + 1));
++    }
++    env->DeleteLocalRef(arr);
++    return out;
++}
++
++bool AppInstalled(const std::string& package, std::string& label) {
++    JNIEnv* env = Env();
++    if (!env || !activityClass) return false;
++    jstring jpkg = JStr(env, package);
++    jstring s = static_cast<jstring>(env->CallStaticObjectMethod(activityClass, mAppLabel, jpkg));
++    env->DeleteLocalRef(jpkg);
++    if (!Cleared(env) || !s) return false;
++    label = Str(env, s);
++    env->DeleteLocalRef(s);
++    return true;
++}
++
++std::string LaunchApp(const std::string& package) {
++    JNIEnv* env = Env();
++    if (!env || !activityClass) return "NO_ACTIVITY";
++    jstring jpkg = JStr(env, package);
++    jstring s = static_cast<jstring>(env->CallStaticObjectMethod(activityClass, mLaunchApp, jpkg));
++    env->DeleteLocalRef(jpkg);
++    if (!Cleared(env)) return "EXCEPTION";
++    std::string out = Str(env, s);
++    if (s) env->DeleteLocalRef(s);
++    return out;
++}
++
++bool AppIcon(const std::string& package, const std::string& pngPath) {
++    JNIEnv* env = Env();
++    if (!env || !activityClass) return false;
++    jstring a[2] = {JStr(env, package), JStr(env, pngPath)};
++    jboolean ok = env->CallStaticBooleanMethod(activityClass, mAppIcon, a[0], a[1]);
++    for (jstring j : a) env->DeleteLocalRef(j);
++    return Cleared(env) && ok;
++}
++
+ } // namespace android
+ } // namespace port
+diff --git a/src/port/android/android_jni.h b/src/port/android/android_jni.h
+index 44f5229..a8f3221 100644
+--- a/src/port/android/android_jni.h
++++ b/src/port/android/android_jni.h
+@@ -4,6 +4,7 @@
+ // compatibility layer calls those.
+ #pragma once
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace port {
+@@ -38,5 +39,15 @@ bool EmulatorInstalled(const std::string& package, const std::string& activity,
+ std::string Launch(const std::string& package, const std::string& activity, const std::string& action,
+                    const std::string& extra, const std::string& gamePath);
+ 
++// Any installed app with a launcher icon can be a game in the menu (an Android port,
++// say). InstalledApps: the package and the name of each, this app left out.
++std::vector<std::pair<std::string, std::string>> InstalledApps();
++// `package` is installed and can be started; `label` receives the app's name.
++bool AppInstalled(const std::string& package, std::string& label);
++// Starts it as the launcher would. "" on success, otherwise an error code.
++std::string LaunchApp(const std::string& package);
++// Writes its icon as a square PNG at `pngPath`. False when that failed.
++bool AppIcon(const std::string& package, const std::string& pngPath);
++
+ } // namespace android
+ } // namespace port
+diff --git a/src/port/android/main_android.cpp b/src/port/android/main_android.cpp
+index c214cd2..22a202a 100644
+--- a/src/port/android/main_android.cpp
++++ b/src/port/android/main_android.cpp
+@@ -359,8 +359,10 @@ void EndSession(bool failed) {
+ 
+ // Calls the emulator. From here on the system takes this app out of the front.
+ void Fire() {
+-    std::string err = droid::Launch(session.package, session.target->activity, session.target->action,
+-                                    session.target->extra, session.file);
++    // No target: an installed app added as a game, started as the launcher would.
++    std::string err = session.target ? droid::Launch(session.package, session.target->activity, session.target->action,
++                                                     session.target->extra, session.file)
++                                     : droid::LaunchApp(session.package);
+     if (!err.empty()) {
+         Log("could not start %s: %s", session.package.c_str(), err.c_str());
+         EndSession(true);
+@@ -873,6 +875,23 @@ std::string LaunchGame(const std::string& id) {
+         if (g.id == id) game = &g;
+     if (!game) return "NO_GAME";
+ 
++    if (game->pc && !game->aumid.empty()) {
++        // An installed app added as a game (its package name is kept where Windows keeps a
++        // Store app's AUMID). The same launch screen and session as an emulator's; Fire()
++        // starts it with its launcher intent.
++        const std::string package = port::Utf8(game->aumid);
++        std::string label;
++        if (!droid::AppInstalled(package, label)) return "STORE_MISSING"; // uninstalled since it was added
++        session = Session();
++        session.stage = Stage::Covering;
++        session.id = id;
++        session.package = package;
++        session.at = GetTickCount64();
++        runningId = id;
++        Log("starting %s as the app %s", id.c_str(), package.c_str());
++        return {};
++    }
++
+     std::string emuId = cfg.defaultEmu;
+     auto per = cfg.perGame.find(id);
+     if (per != cfg.perGame.end() && cfg.emulators.count(per->second)) emuId = per->second;
+@@ -1007,17 +1026,32 @@ bool RequestCapture() {
+ bool ProgramInfo(const std::wstring&, std::wstring&, const std::wstring&) {
+     return false; // no PC games here
+ }
++// There are no Microsoft Store apps here, but the same hooks serve the installed Android
++// apps: a StoreApp's `aumid` is the app's package name, and the menu's "add" list, the
++// picture and the check that it is still installed all come through these four.
+ bool StoreAppsSupported() {
+-    return false; // nor Microsoft Store apps
++    return true;
+ }
+-bool StoreAppInstalled(const std::wstring&) {
+-    return false;
++bool StoreAppInstalled(const std::wstring& aumid) {
++    std::string label;
++    return !aumid.empty() && droid::AppInstalled(port::Utf8(aumid), label);
+ }
+ std::vector<StoreApp> ListStoreApps() {
+-    return {};
++    std::vector<std::pair<std::string, StoreApp>> sorted; // (lower-case name, app)
++    for (const auto& a : droid::InstalledApps()) {
++        StoreApp app;
++        app.aumid = port::Wide(a.first);
++        app.name = port::Wide(a.second);
++        sorted.emplace_back(LowerAscii(a.second), std::move(app));
++    }
++    std::stable_sort(sorted.begin(), sorted.end(),
++                     [](const auto& x, const auto& y) { return x.first < y.first; });
++    std::vector<StoreApp> out;
++    for (auto& e : sorted) out.push_back(std::move(e.second));
++    return out;
+ }
+-bool StoreAppIcon(const StoreApp&, const std::wstring&) {
+-    return false;
++bool StoreAppIcon(const StoreApp& app, const std::wstring& iconPng) {
++    return droid::AppIcon(port::Utf8(app.aumid), port::NativePath(iconPng));
+ }
+ std::vector<bool> ConnectedPads() {
+     return {padConnected[0], padConnected[1], padConnected[2], padConnected[3]};
+diff --git a/src/ui.cpp b/src/ui.cpp
+index 7b3136a..953779a 100644
+--- a/src/ui.cpp
++++ b/src/ui.cpp
+@@ -2747,7 +2747,8 @@ void FinishLaunch() {
+         else if (err == "PROGRAM_MISSING")
+             Info(L"No se encuentra el programa.\nPuede que se haya movido o borrado.");
+         else if (err == "STORE_MISSING")
+-            Info(L"Esta aplicación de Microsoft Store ya no está instalada.\nPuedes quitarla en sus opciones.");
++            Info(OnAndroid() ? L"Esta aplicación ya no está instalada.\nPuedes quitarla en sus opciones." // [android]
++                             : L"Esta aplicación de Microsoft Store ya no está instalada.\nPuedes quitarla en sus opciones.");
+         else if (err == "UNTRACKED")
+             Info(L"Se ha abierto la aplicación, pero NSW-Home no puede seguirla:\nno cuenta su tiempo de juego ni puede cerrarla.");
+         else
+@@ -14302,7 +14303,7 @@ std::vector<StoreApp> storeApps;
+ void StorePick(bool all, std::function<void()> added);
+ void StoreAdd(bool all, std::function<void()> added) {
+     auto found = std::make_shared<std::vector<StoreApp>>();
+-    ScRun(L"Buscando las aplicaciones de Microsoft Store…", [found] { *found = ListStoreApps(); }, [found, all, added] {
++    ScRun(OnAndroid() ? L"Buscando las aplicaciones instaladas…" : L"Buscando las aplicaciones de Microsoft Store…", [found] { *found = ListStoreApps(); }, [found, all, added] {
+         storeApps = std::move(*found);
+         StorePick(all, added);
+     });
+@@ -14324,7 +14325,8 @@ void StorePick(bool all, std::function<void()> added) {
+         return;
+     }
+     if (apps.empty()) {
+-        Info(L"No se ha encontrado ninguna aplicación de Microsoft Store para añadir.");
++        Info(OnAndroid() ? L"No se ha encontrado ninguna aplicación para añadir."
++                         : L"No se ha encontrado ninguna aplicación de Microsoft Store para añadir.");
+         return;
+     }
+     std::vector<std::wstring> items;
+@@ -14334,7 +14336,8 @@ void StorePick(bool all, std::function<void()> added) {
+         items.push_back(a.name);
+     }
+     const int skip = anyGame ? 1 : 0;
+-    Pick(L"Añadir juego de Microsoft Store", items, -1, [apps, all, skip, added](int i) {
++    Pick(OnAndroid() ? L"Añadir aplicación de Android" : L"Añadir juego de Microsoft Store", items, -1,
++         [apps, all, skip, added](int i) {
+         if (i < 0) return;
+         if (i < skip) {
+             StorePick(!all, added); // the same list, read once
+@@ -14438,7 +14441,7 @@ void PcOptions() {
+         Game* game = FindGame(optionsGame);
+         if (!game) return rows;
+         if (!game->aumid.empty()) {
+-            rows.push_back({L"Tipo", L"Aplicación de Microsoft Store", nullptr});
++            rows.push_back({L"Tipo", OnAndroid() ? L"Aplicación de Android" : L"Aplicación de Microsoft Store", nullptr});
+             lang::Ignore(game->aumid);
+             rows.push_back({L"Identificador", SetupFit(game->aumid, 21, 330), nullptr});
+         } else {
+@@ -14828,6 +14831,14 @@ std::vector<Row> NSWHomeRows() {
+     if (OnAndroid()) rows.push_back(ValRow(L"Claves de la consola", KeysDir().empty() ? L"No encontradas" : L"Encontradas"));
+     rows.push_back(ActRow(L"Volver a buscar juegos", [] { RescanAsync(); }));
+ 
++    if (OnAndroid()) { // [android] no programs of its own, but any installed app can be added as a game
++        rows.push_back(HeadRow(L"Aplicaciones de Android"));
++        for (const PcGame& g : cfg.pcGames) {
++            const std::string id = g.id;
++            rows.push_back(ValRow(g.name, L"Quitar", [id] { PcAskRemove(id, [] { RescanAsync(); }); }));
++        }
++        rows.push_back(ActRow(L"Añadir aplicación de Android…", [] { StoreAdd(true, [] { RescanAsync(); }); }));
++    }
+     if (!OnAndroid()) { // [android] no programs to start there, and the keys are a private copy
+         rows.push_back(HeadRow(L"Programas de PC"));
+         for (const PcGame& g : cfg.pcGames) {
+@@ -21418,6 +21429,18 @@ std::vector<SetupRow> SetupRows() {
+             rows.back().pathLabel = true;
+         }
+         if (!su.pc || !cfg.gameDirs.empty()) rows.push_back({L"Añadir carpeta…", L"", [] { SetupTakeGameDir(SetupPick(0)); }});
++        if (OnAndroid()) { // [android] any installed app can be added as a game
++            for (const PcGame& g : cfg.pcGames) {
++                const std::string id = g.id;
++                rows.push_back({g.name, L"Quitar", [id] { PcAskRemove(id, [] { SetupRescan(); }); }});
++            }
++            rows.push_back({L"Añadir aplicación de Android…", L"", [] {
++                StoreAdd(true, [] {
++                    su.sel++; // stays on this row, which has moved down by the one added
++                    SetupRescan();
++                });
++            }});
++        }
+         if (!OnAndroid()) { // [android] no programs to start there
+             for (const PcGame& g : cfg.pcGames) {
+                 const std::string id = g.id;
